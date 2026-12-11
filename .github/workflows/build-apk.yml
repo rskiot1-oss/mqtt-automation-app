@@ -1,53 +1,196 @@
-name: Build Android APK
+
+name: Build MQTT Automation Android APK
 
 on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
+      # ------------------------------------------------
+      # 1. Checkout
+      # ------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      # ------------------------------------------------
+      # 2. Setup Node.js
+      # ------------------------------------------------
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '18'
 
-      - name: Set up JDK 17
+      # ------------------------------------------------
+      # 3. Setup Java for Android Gradle
+      # ------------------------------------------------
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Bootstrap Android native Gradle project
+      # ------------------------------------------------
+      # 4. Validate project
+      # ------------------------------------------------
+      - name: Validate React Native project
         run: |
           set -e
-          cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml.bak
-          npx --yes @react-native-community/cli@13.6.9 init MqttAutomationApp --version 0.74.5 --skip-install --skip-git-init --directory /tmp/rn-template
-          rm -rf android
-          cp -r /tmp/rn-template/android ./android
-          cp /tmp/AndroidManifest.xml.bak android/app/src/main/AndroidManifest.xml
+
+          echo "Checking project files..."
+
+          test -f package.json || {
+            echo "ERROR: package.json missing"
+            exit 1
+          }
+
+          test -f index.js || {
+            echo "ERROR: index.js missing"
+            exit 1
+          }
+
+          node -e "
+            const p = require('./package.json');
+            console.log('App:', p.name);
+            console.log('React Native:', p.dependencies?.['react-native']);
+          "
+
+      # ------------------------------------------------
+      # 5. Generate Android native project if missing
+      # ------------------------------------------------
+      - name: Bootstrap Android project
+        run: |
+          set -e
+
+          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
+
+            echo "Android native project missing."
+            echo "Generating React Native Android template..."
+
+            npx --yes @react-native-community/cli@13.6.9 init MqttAutomationApp \
+              --version 0.74.5 \
+              --skip-install \
+              --skip-git-init \
+              --directory /tmp/rn-template
+
+            rm -rf android
+
+            cp -r /tmp/rn-template/android ./android
+
+          else
+
+            echo "Existing Android native project found."
+            echo "Preserving existing native files."
+
+          fi
+
           chmod +x android/gradlew
 
-      - name: Install dependencies
-        run: npm install --legacy-peer-deps
-
-      - name: Bundle JS for standalone APK
+      # ------------------------------------------------
+      # 6. Install dependencies
+      # ------------------------------------------------
+      - name: Install Node dependencies
         run: |
+          set -e
+
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
+
+      # ------------------------------------------------
+      # 7. Validate native Android configuration
+      # ------------------------------------------------
+      - name: Validate Android project
+        run: |
+          set -e
+
+          test -f android/gradlew
+          test -f android/settings.gradle
+          test -f android/app/build.gradle
+          test -f android/app/src/main/AndroidManifest.xml
+
+          echo "Android project validation successful."
+
+      # ------------------------------------------------
+      # 8. Bundle JavaScript
+      # ------------------------------------------------
+      - name: Bundle JavaScript
+        run: |
+          set -e
+
           mkdir -p android/app/src/main/assets
-          npx react-native bundle --platform android --dev false --entry-file index.js --bundle-output android/app/src/main/assets/index.android.bundle --assets-dest android/app/src/main/res
 
-      - name: Build Standalone Debug APK
+          npx react-native bundle \
+            --platform android \
+            --dev false \
+            --entry-file index.js \
+            --bundle-output android/app/src/main/assets/index.android.bundle \
+            --assets-dest android/app/src/main/res
+
+          test -s android/app/src/main/assets/index.android.bundle
+
+          echo "JS bundle created successfully."
+
+      # ------------------------------------------------
+      # 9. Build APK
+      # ------------------------------------------------
+      - name: Build Debug APK
         run: |
-          cd android
-          ./gradlew assembleDebug --no-daemon
+          set -e
 
-      - name: Upload APK
+          cd android
+
+          ./gradlew assembleDebug \
+            --no-daemon \
+            --stacktrace
+
+      # ------------------------------------------------
+      # 10. Validate APK
+      # ------------------------------------------------
+      - name: Verify APK
+        run: |
+          set -e
+
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+
+          test -f "$APK"
+          test -s "$APK"
+
+          echo "APK successfully generated."
+          ls -lh "$APK"
+
+      # ------------------------------------------------
+      # 11. Upload APK
+      # ------------------------------------------------
+      - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: MqttAutomationApp-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # ------------------------------------------------
+      # 12. Upload build diagnostics on failure
+      # ------------------------------------------------
+      - name: Upload Gradle diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Android-build-diagnostics
+          path: |
+            android/app/build/reports/
+            android/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
           path: android/app/build/outputs/apk/debug/app-debug.apk
